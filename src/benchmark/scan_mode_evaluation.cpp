@@ -259,7 +259,10 @@ CheckResult check_result(const std::vector<ResultRow>& emitted, const std::vecto
     const auto tolerance = 1e-6 * std::max(1.0, std::abs(right.sum_profit));
     if (left.nation_code != right.nation_code || left.date != right.date ||
         std::abs(left.sum_profit - right.sum_profit) > tolerance) {
-      result.message += " row " + std::to_string(index) + " differs";
+      result.message += " row " + std::to_string(index) + " differs: (" + std::to_string(left.nation_code) + ", " +
+                        std::to_string(left.date) + ", " + std::to_string(left.sum_profit) + ") != (" +
+                        std::to_string(right.nation_code) + ", " + std::to_string(right.date) + ", " +
+                        std::to_string(right.sum_profit) + ")";
       return result;
     }
   }
@@ -623,6 +626,9 @@ struct DateLookup {
 // Aggregates the rows of the nations [low, high] by (nation, o_orderdate) and sorts the groups by the ordering.
 std::vector<ResultRow> aggregate_unit(const NationRows& rows, const uint8_t low, const FlatMap<float>& partsupp,
                                       const DateLookup& dates) {
+  // Hyrise computes each operation of the amount expression with float rounding. A fused multiply add would round
+  // differently, so the compiler must not contract the expression.
+#pragma clang fp contract(off)
   auto result = std::vector<ResultRow>{};
   for (auto nation_index = size_t{0}; nation_index < rows.size(); ++nation_index) {
     auto sums = std::unordered_map<int32_t, double>{};
