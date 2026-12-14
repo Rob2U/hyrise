@@ -47,6 +47,7 @@
 #include "scheduler/job_task.hpp"
 #include "scheduler/node_queue_scheduler.hpp"
 #include "sql/sql_pipeline_builder.hpp"
+#include "sql/sql_plan_cache.hpp"
 #include "storage/chunk.hpp"
 #include "storage/segment_accessor.hpp"
 #include "storage/segment_iterate.hpp"
@@ -660,7 +661,7 @@ struct EmitEvent {
 
 struct RunMetrics {
   std::string plan;
-  double ttfr_ms{0.0};
+  double ttfr_ms{-1.0};  // -1 if the plan emitted no rows.
   double total_ms{0.0};
   double preparation_ms{0.0};
   std::vector<std::pair<std::string, double>> ready_ms;  // ready(R) of each prepared relation.
@@ -919,11 +920,15 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& natio
           orders = prepare_orders();
         }}},
       metrics);
+  // The D join reads lineitem one time, and the hash table on orders reads orders one time.
+  metrics.scans_of_lineitem = 1;
+  metrics.scans_of_orders = 1;
 
   // Units: one unit for each nation partition. Phase 1 is empty.
   auto output = OutputStep{start, nation_count};
   auto limit = PhaseTwoLimit{Hyrise::get().topology.num_cpus()};
   metrics.phase2_ms.assign(nation_count, 0.0);
+  auto created_units = size_t{0};
   for (auto nation = size_t{0}; nation < nation_count; ++nation) {
     if (handover && handover->load()) {
       break;
@@ -937,16 +942,18 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& natio
       limit.release();
     });
     task->schedule();
+    ++created_units;
   }
-  metrics.units = nation_count;
   limit.wait_for_all();
+  metrics.units = created_units;
+  metrics.phase2_ms.resize(created_units);
   if (handover && handover->load()) {
     output.stop();
   }
   output.join();
   metrics.total_ms = milliseconds(Clock::now() - start);
   metrics.emits = output.emits();
-  metrics.ttfr_ms = metrics.emits.empty() ? 0.0 : metrics.emits.front().time_ms;
+  metrics.ttfr_ms = metrics.emits.empty() ? -1.0 : metrics.emits.front().time_ms;
   metrics.stopped_by_handover = output.stopped();
   metrics.rows_before_handover = output.emitted().size();
   return {metrics, output.emitted()};
@@ -986,12 +993,14 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan(const PlanOptions& option
   if (!options.scan_lineitem_in_units) {
     metrics.scans_of_lineitem = 1;
   }
+  if (!options.scan_orders_in_units) {
+    metrics.scans_of_orders = 1;
+  }
 
   // Units (Step 4) and output (Step 5).
   const auto ranges = options.scan_lineitem_in_units ? unit_ranges(nation_count, options.doubling_batches)
                                                      : unit_ranges(nation_count, false);
   const auto unit_count = ranges.size();
-  metrics.units = unit_count;
   metrics.phase1_ms.assign(unit_count, 0.0);
   metrics.phase2_ms.assign(unit_count, 0.0);
   metrics.phase1_lineitem_ms.assign(unit_count, 0.0);
@@ -1002,6 +1011,7 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan(const PlanOptions& option
   auto unit_rows = std::vector<NationRows>(unit_count);
   auto unit_dates = std::vector<FlatMap<int32_t>>(unit_count);
 
+  auto created_units = size_t{0};
   for (auto unit = size_t{0}; unit < unit_count; ++unit) {
     if (handover && handover->load()) {
       break;
@@ -1055,15 +1065,21 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan(const PlanOptions& option
       limit.release();
     });
     task->schedule();
+    ++created_units;
   }
   limit.wait_for_all();
+  metrics.units = created_units;
+  metrics.phase1_ms.resize(created_units);
+  metrics.phase2_ms.resize(created_units);
+  metrics.phase1_lineitem_ms.resize(created_units);
+  metrics.phase1_orders_ms.resize(created_units);
   if (handover && handover->load()) {
     output.stop();
   }
   output.join();
   metrics.total_ms = milliseconds(Clock::now() - start);
   metrics.emits = output.emits();
-  metrics.ttfr_ms = metrics.emits.empty() ? 0.0 : metrics.emits.front().time_ms;
+  metrics.ttfr_ms = metrics.emits.empty() ? -1.0 : metrics.emits.front().time_ms;
   metrics.stopped_by_handover = output.stopped();
   metrics.rows_before_handover = output.emitted().size();
   return {metrics, output.emitted()};
@@ -1286,12 +1302,19 @@ int main(int argc, char* argv[]) {
 
   Hyrise::get().topology.use_default_topology(cores);
   Hyrise::get().set_scheduler(std::make_shared<NodeQueueScheduler>());
-  std::cout << "Workers: " << Hyrise::get().topology.num_cpus() << ", scale factor: " << scale_factor
-            << ", runs: " << runs << std::endl;
 
   const auto generation_start = Clock::now();
   TPCHTableGenerator{scale_factor, ClusteringConfiguration::None}.generate_and_store();
   std::cout << "Generation: " << milliseconds(Clock::now() - generation_start) << " ms" << std::endl;
+
+  // The table generator sets its own topology and scheduler. Set the requested ones again after the generation.
+  Hyrise::get().topology.use_default_topology(cores);
+  Hyrise::get().set_scheduler(std::make_shared<NodeQueueScheduler>());
+  // Cache the plans as the benchmark runner does. Then the blocking plan does not optimize the query in each run.
+  Hyrise::get().default_pqp_cache = std::make_shared<SQLPhysicalPlanCache>();
+  Hyrise::get().default_lqp_cache = std::make_shared<SQLLogicalPlanCache>();
+  std::cout << "Workers: " << Hyrise::get().topology.num_cpus() << ", scale factor: " << scale_factor
+            << ", runs: " << runs << std::endl;
 
   const auto nations = load_nations();
 
@@ -1340,8 +1363,9 @@ int main(int argc, char* argv[]) {
       metrics.check = check_result(emitted, reference);
     } else {
       // With a handover, the emitted rows must be a prefix of the reference result.
-      const auto prefix = std::vector<ResultRow>(reference.begin(),
-                                                 reference.begin() + static_cast<std::ptrdiff_t>(emitted.size()));
+      const auto length = std::min(emitted.size(), reference.size());
+      const auto prefix =
+          std::vector<ResultRow>(reference.begin(), reference.begin() + static_cast<std::ptrdiff_t>(length));
       metrics.check = check_result(emitted, prefix);
     }
     return metrics;
