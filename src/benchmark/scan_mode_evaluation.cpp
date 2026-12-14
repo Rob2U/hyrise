@@ -160,6 +160,16 @@ class RadixMap {
 
 // Runs function(index) for each index in [0, count), with one scheduler task for each index, and waits for them. The
 // calling thread must not be a worker thread, because a waiting worker executes unrelated tasks.
+// The priority of the phase 2 tasks. The environment variable SCAN_MODE_PHASE2_PRIORITY=default selects the default
+// priority, to measure the effect of the high priority.
+SchedulePriority phase_two_priority() {
+  static const auto priority = []() {
+    const auto* const value = std::getenv("SCAN_MODE_PHASE2_PRIORITY");
+    return (value && std::string_view{value} == "default") ? SchedulePriority::Default : SchedulePriority::High;
+  }();
+  return priority;
+}
+
 void run_tasks(const size_t count, const std::function<void(size_t)>& function) {
   auto tasks = std::vector<std::shared_ptr<AbstractTask>>{};
   tasks.reserve(count);
@@ -413,10 +423,12 @@ uint64_t partsupp_key(const int32_t partkey, const int32_t suppkey) {
 FlatMap<float> prepare_partsupp(const GreenParts& green) {
   const auto partsupp = table_by_name("partsupp");
   const auto chunk_count = static_cast<size_t>(partsupp->chunk_count());
+
   struct Entry {
     uint64_t key;
     float cost;
   };
+
   auto entries_by_chunk = std::vector<std::vector<Entry>>(chunk_count);
   const auto partkey_column = partsupp->column_id_by_name("ps_partkey");
   const auto suppkey_column = partsupp->column_id_by_name("ps_suppkey");
@@ -462,11 +474,13 @@ FlatMap<float> prepare_partsupp(const GreenParts& green) {
 RadixMap<int32_t> prepare_orders() {
   const auto orders = table_by_name("orders");
   const auto chunk_count = static_cast<size_t>(orders->chunk_count());
+
   struct Entry {
     uint64_t key;
     uint64_t hash;
     int32_t date;
   };
+
   auto buckets = std::vector<std::array<std::vector<Entry>, RADIX_PARTS>>(chunk_count);
   const auto key_column = orders->column_id_by_name("o_orderkey");
   const auto date_column = orders->column_id_by_name("o_orderdate");
@@ -538,46 +552,55 @@ using NationRows = std::vector<std::vector<std::vector<LineRow>>>;
 // Scans all of lineitem in parallel, with one task for each stored chunk. Keeps the rows of green parts whose supplier
 // has a nation code in [low, high]. Reads l_suppkey and l_partkey for all rows and the other columns only for the
 // kept rows.
+//
+// The two passes have no data dependent branches. A branch on the range test is hard to predict for a range in the
+// middle of the nation codes. With such branches, the scan for the nation in the middle took almost two times as long
+// as the scan for the first nation (SF 1: 17 ms and 9 ms). Thus pass 2 writes each offset at the next free position
+// and increments the position by the result of the test (0 or 1). The buffers are not initialized, because each
+// pass writes them before it reads them.
 NationRows scan_lineitem(const GreenParts& green, const SupplierNations& suppliers, const uint8_t low,
                          const uint8_t high) {
   const auto lineitem = table_by_name("lineitem");
   const auto chunk_count = static_cast<size_t>(lineitem->chunk_count());
   const auto columns = lineitem_columns(*lineitem);
   const auto nation_count = static_cast<size_t>(high - low + 1);
+  const auto range_width = static_cast<uint8_t>(high - low);
   auto result = NationRows(nation_count, std::vector<std::vector<LineRow>>(chunk_count));
   run_tasks(chunk_count, [&](size_t index) {
     const auto chunk_id = chunk_id_of(index);
     const auto chunk = lineitem->get_chunk(chunk_id);
     const auto size = static_cast<size_t>(chunk->size());
-    // 0xFF marks a row that is not kept.
-    auto nation_of_row = std::vector<uint8_t>(size);
-    auto suppkeys = std::vector<int32_t>(size);
+    // Pass 1: 1 if the nation of the supplier is in the range, else 0. One unsigned comparison tests
+    // low <= code <= high.
+    const auto in_range = std::make_unique_for_overwrite<uint8_t[]>(size);
     iterate_column<int32_t>(*lineitem, chunk_id, columns.suppkey, [&](size_t offset, int32_t suppkey) {
       const auto code = suppliers.nation_code_by_suppkey[suppkey];
-      nation_of_row[offset] = (code >= low && code <= high) ? code : uint8_t{0xFF};
-      suppkeys[offset] = suppkey;
+      in_range[offset] = static_cast<uint8_t>(code - low) <= range_width ? 1 : 0;
     });
-    auto kept_offsets = std::vector<ChunkOffset>{};
-    auto kept_partkeys = std::vector<int32_t>{};
+    // Pass 2: the offsets of the rows in the range whose part is green. kept_count is never larger than the number of
+    // rows that the pass has read before, thus each write is inside the buffer.
+    const auto kept_offsets = std::make_unique_for_overwrite<ChunkOffset::base_type[]>(size);
+    auto kept_count = size_t{0};
     iterate_column<int32_t>(*lineitem, chunk_id, columns.partkey, [&](size_t offset, int32_t partkey) {
-      if (nation_of_row[offset] != 0xFF && green.is_green[partkey]) {
-        kept_offsets.emplace_back(static_cast<ChunkOffset::base_type>(offset));
-        kept_partkeys.push_back(partkey);
-      }
+      kept_offsets[kept_count] = static_cast<ChunkOffset::base_type>(offset);
+      kept_count += static_cast<size_t>(in_range[offset] & green.is_green[partkey]);
     });
-    if (kept_offsets.empty()) {
+    if (kept_count == 0) {
       return;
     }
     const auto orderkeys = create_segment_accessor<int32_t>(chunk->get_segment(columns.orderkey));
+    const auto partkeys = create_segment_accessor<int32_t>(chunk->get_segment(columns.partkey));
+    const auto suppkeys = create_segment_accessor<int32_t>(chunk->get_segment(columns.suppkey));
     const auto quantities = create_segment_accessor<float>(chunk->get_segment(columns.quantity));
     const auto prices = create_segment_accessor<float>(chunk->get_segment(columns.extendedprice));
     const auto discounts = create_segment_accessor<float>(chunk->get_segment(columns.discount));
-    for (auto kept_index = size_t{0}; kept_index < kept_offsets.size(); ++kept_index) {
-      const auto offset = kept_offsets[kept_index];
-      const auto nation = nation_of_row[offset];
-      result[nation - low][index].push_back(LineRow{*orderkeys->access(offset), kept_partkeys[kept_index],
-                                                    suppkeys[offset], *quantities->access(offset),
-                                                    *prices->access(offset), *discounts->access(offset)});
+    for (auto kept_index = size_t{0}; kept_index < kept_count; ++kept_index) {
+      const auto offset = ChunkOffset{kept_offsets[kept_index]};
+      const auto suppkey = *suppkeys->access(offset);
+      const auto nation = suppliers.nation_code_by_suppkey[suppkey];
+      result[nation - low][index].push_back(LineRow{*orderkeys->access(offset), *partkeys->access(offset), suppkey,
+                                                    *quantities->access(offset), *prices->access(offset),
+                                                    *discounts->access(offset)});
     }
   });
   return result;
@@ -670,6 +693,8 @@ struct RunMetrics {
   std::vector<double> phase1_lineitem_ms;                // Scan of lineitem in phase 1 of each unit.
   std::vector<double> phase1_orders_ms;                  // Scan of orders in phase 1 of each unit.
   std::vector<EmitEvent> emits;
+  // Time line of the first unit, from the start of the plan: end of phase 1, start and end of phase 2.
+  std::array<double, 3> first_unit_ms{-1.0, -1.0, -1.0};
   size_t units{0};
   size_t scans_of_lineitem{0};
   size_t scans_of_orders{0};
@@ -678,46 +703,44 @@ struct RunMetrics {
   CheckResult check;
 };
 
-// The output step. Units complete in any order. The output thread emits the rows of all complete units below the
-// watermark, that is all complete units before the first unit that is not complete.
+// The output step. Units complete in any order. The rows of all complete units before the first unit that is not
+// complete are below the watermark.
+//
+// The output step has no own thread. The task that completes the unit at the watermark emits the rows itself. A first
+// version had an output thread. While the workers scanned the next unit, this thread waited 2 to 4 ms for a core
+// before it could emit the first unit (SF 1, 4 cores).
 class OutputStep {
  public:
-  OutputStep(const Clock::time_point start, const size_t unit_count) : _start{start}, _buffers(unit_count) {
-    _complete.assign(unit_count, false);
-    _thread = std::thread([this]() {
-      _run();
-    });
-  }
+  OutputStep(const Clock::time_point start, const size_t unit_count)
+      : _start{start}, _buffers(unit_count), _complete(unit_count, false) {}
 
-  OutputStep(const OutputStep&) = delete;
-  OutputStep& operator=(const OutputStep&) = delete;
-  OutputStep(OutputStep&&) = delete;
-  OutputStep& operator=(OutputStep&&) = delete;
-
-  ~OutputStep() {
-    if (_thread.joinable()) {
-      stop();
-      _thread.join();
-    }
-  }
-
-  // The notification is inside the lock, so the object cannot be destroyed between the change and the notification.
+  // Called by the task that completes a unit. If the unit is at the watermark, the task emits the rows of this unit and
+  // of all complete units after it. The rows of each unit are sorted, and the units follow the ordering, so the
+  // emitted rows are sorted.
   void complete(const size_t unit, std::vector<ResultRow>&& rows) {
     const auto lock = std::lock_guard<std::mutex>{_mutex};
+    if (_stopped) {
+      return;
+    }
     _buffers[unit] = std::move(rows);
     _complete[unit] = true;
-    _condition.notify_one();
+    if (unit != _next) {
+      return;
+    }
+    while (_next < _buffers.size() && _complete[_next]) {
+      auto& buffer = _buffers[_next];
+      _emitted.insert(_emitted.end(), buffer.begin(), buffer.end());
+      buffer = {};
+      ++_next;
+    }
+    _emits.push_back(EmitEvent{milliseconds(Clock::now() - _start), _emitted.size()});
   }
 
-  // Handover: stop at once and keep the rows that are already emitted.
+  // Handover: emit nothing more and keep the rows that are already emitted.
   void stop() {
     const auto lock = std::lock_guard<std::mutex>{_mutex};
     _stopped = true;
-    _condition.notify_one();
-  }
-
-  void join() {
-    _thread.join();
+    _stopped_by_handover = _next < _buffers.size();
   }
 
   bool stopped() const {
@@ -733,43 +756,15 @@ class OutputStep {
   }
 
  private:
-  void _run() {
-    auto next = size_t{0};
-    while (next < _buffers.size()) {
-      auto batch = std::vector<ResultRow>{};
-      {
-        auto lock = std::unique_lock<std::mutex>{_mutex};
-        _condition.wait(lock, [&]() {
-          return _stopped || _complete[next];
-        });
-        if (_stopped) {
-          _stopped_by_handover = true;
-          return;
-        }
-        // The watermark is the lower bound of the first unit that is not complete. Emit all units before it.
-        while (next < _buffers.size() && _complete[next]) {
-          auto& rows = _buffers[next];
-          batch.insert(batch.end(), rows.begin(), rows.end());
-          rows = {};
-          ++next;
-        }
-      }
-      // The rows of each unit are sorted, and the units follow the ordering, so the batch is sorted.
-      _emitted.insert(_emitted.end(), batch.begin(), batch.end());
-      _emits.push_back(EmitEvent{milliseconds(Clock::now() - _start), _emitted.size()});
-    }
-  }
-
   const Clock::time_point _start;
   std::vector<std::vector<ResultRow>> _buffers;
   std::vector<bool> _complete;
+  size_t _next{0};
   std::mutex _mutex;
-  std::condition_variable _condition;
   bool _stopped{false};
   bool _stopped_by_handover{false};
   std::vector<ResultRow> _emitted;
   std::vector<EmitEvent> _emits;
-  std::thread _thread;
 };
 
 // Limits the number of units in phase 2 (W_2) and waits for all of them at the end.
@@ -807,8 +802,7 @@ class PhaseTwoLimit {
 
 // Runs a list of preparation parts, each in its own thread (not a worker thread), and records ready(R) of each part.
 void prepare_in_parallel(const Clock::time_point start,
-                         const std::vector<std::pair<std::string, std::function<void()>>>& parts,
-                         RunMetrics& metrics) {
+                         const std::vector<std::pair<std::string, std::function<void()>>>& parts, RunMetrics& metrics) {
   auto threads = std::vector<std::thread>{};
   auto ready = std::vector<double>(parts.size());
   for (auto index = size_t{0}; index < parts.size(); ++index) {
@@ -831,9 +825,9 @@ void prepare_in_parallel(const Clock::time_point start,
 
 struct PlanOptions {
   std::string name;
-  bool scan_lineitem_in_units{false};  // Input mode of lineitem: scanned (true) or prepared partitioned (false).
-  bool scan_orders_in_units{false};    // Input mode of orders: scanned (true) or prepared complete (false).
-  bool doubling_batches{false};        // Unit generator: batches of 1, 2, 4, ... nations (true) or one nation.
+  bool scan_lineitem_in_units{false};     // Input mode of lineitem: scanned (true) or prepared partitioned (false).
+  bool scan_orders_in_units{false};       // Input mode of orders: scanned (true) or prepared complete (false).
+  bool doubling_batches{false};           // Unit generator: batches of 1, 2, 4, ... nations (true) or one nation.
   bool sql_join_driving_relation{false};  // Plan A: D is a Hyrise SQL join.
 };
 
@@ -883,8 +877,7 @@ std::vector<ResultRow> aggregate_sql_unit(const std::vector<std::vector<DrivingR
   return result;
 }
 
-std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& nations,
-                                                           const std::atomic<bool>* handover) {
+std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& nations, const std::atomic<bool>* handover) {
   auto metrics = RunMetrics{};
   metrics.plan = "A_sql_join";
   const auto start = Clock::now();
@@ -916,13 +909,15 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& natio
             });
           });
         }},
-       {"orders_hash_table", [&]() {
+       {"orders_hash_table",
+        [&]() {
           orders = prepare_orders();
         }}},
       metrics);
   // The D join reads lineitem one time, and the hash table on orders reads orders one time.
   metrics.scans_of_lineitem = 1;
   metrics.scans_of_orders = 1;
+  metrics.first_unit_ms[0] = milliseconds(Clock::now() - start);
 
   // Units: one unit for each nation partition. Phase 1 is empty.
   auto output = OutputStep{start, nation_count};
@@ -934,13 +929,20 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& natio
       break;
     }
     limit.acquire();
-    const auto task = std::make_shared<JobTask>([&, nation]() {
-      const auto phase2_start = Clock::now();
-      auto rows = aggregate_sql_unit(partitions[nation], static_cast<uint8_t>(nation), orders);
-      metrics.phase2_ms[nation] = milliseconds(Clock::now() - phase2_start);
-      output.complete(nation, std::move(rows));
-      limit.release();
-    });
+    const auto task = std::make_shared<JobTask>(
+        [&, nation]() {
+          const auto phase2_start = Clock::now();
+          auto rows = aggregate_sql_unit(partitions[nation], static_cast<uint8_t>(nation), orders);
+          const auto phase2_end = Clock::now();
+          metrics.phase2_ms[nation] = milliseconds(phase2_end - phase2_start);
+          if (nation == 0) {
+            metrics.first_unit_ms[1] = milliseconds(phase2_start - start);
+            metrics.first_unit_ms[2] = milliseconds(phase2_end - start);
+          }
+          output.complete(nation, std::move(rows));
+          limit.release();
+        },
+        phase_two_priority());
     task->schedule();
     ++created_units;
   }
@@ -950,7 +952,6 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& natio
   if (handover && handover->load()) {
     output.stop();
   }
-  output.join();
   metrics.total_ms = milliseconds(Clock::now() - start);
   metrics.emits = output.emits();
   metrics.ttfr_ms = metrics.emits.empty() ? -1.0 : metrics.emits.front().time_ms;
@@ -961,7 +962,7 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan_a(const NationInfo& natio
 
 // Plans B, B2 and C. Returns the metrics and the emitted rows.
 std::pair<RunMetrics, std::vector<ResultRow>> run_plan(const PlanOptions& options, const NationInfo& nations,
-                                                         const std::atomic<bool>* handover) {
+                                                       const std::atomic<bool>* handover) {
   auto metrics = RunMetrics{};
   metrics.plan = options.name;
   const auto start = Clock::now();
@@ -1051,19 +1052,31 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan(const PlanOptions& option
       metrics.phase1_orders_ms[unit] = milliseconds(Clock::now() - orders_start);
     }
     metrics.phase1_ms[unit] = milliseconds(Clock::now() - phase1_start);
+    if (unit == 0) {
+      metrics.first_unit_ms[0] = milliseconds(Clock::now() - start);
+    }
 
     // Phase 2 (W_2 = workers) as a new task. The generator continues with phase 1 of the next unit.
     limit.acquire();
-    const auto task = std::make_shared<JobTask>([&, unit, low]() {
-      const auto phase2_start = Clock::now();
-      const auto lookup = options.scan_orders_in_units ? DateLookup{nullptr, &unit_dates[unit]}
-                                                       : DateLookup{&orders, nullptr};
-      auto rows = aggregate_unit(unit_rows[unit], low, partsupp, lookup);
-      unit_rows[unit] = {};
-      metrics.phase2_ms[unit] = milliseconds(Clock::now() - phase2_start);
-      output.complete(unit, std::move(rows));
-      limit.release();
-    });
+    // Phase 2 has a higher priority than the scan tasks of phase 1. Else phase 2 of a unit waits in the queues behind
+    // the scan tasks of the next unit, and the first output comes later.
+    const auto task = std::make_shared<JobTask>(
+        [&, unit, low]() {
+          const auto phase2_start = Clock::now();
+          const auto lookup =
+              options.scan_orders_in_units ? DateLookup{nullptr, &unit_dates[unit]} : DateLookup{&orders, nullptr};
+          auto rows = aggregate_unit(unit_rows[unit], low, partsupp, lookup);
+          unit_rows[unit] = {};
+          const auto phase2_end = Clock::now();
+          metrics.phase2_ms[unit] = milliseconds(phase2_end - phase2_start);
+          if (unit == 0) {
+            metrics.first_unit_ms[1] = milliseconds(phase2_start - start);
+            metrics.first_unit_ms[2] = milliseconds(phase2_end - start);
+          }
+          output.complete(unit, std::move(rows));
+          limit.release();
+        },
+        phase_two_priority());
     task->schedule();
     ++created_units;
   }
@@ -1076,7 +1089,6 @@ std::pair<RunMetrics, std::vector<ResultRow>> run_plan(const PlanOptions& option
   if (handover && handover->load()) {
     output.stop();
   }
-  output.join();
   metrics.total_ms = milliseconds(Clock::now() - start);
   metrics.emits = output.emits();
   metrics.ttfr_ms = metrics.emits.empty() ? -1.0 : metrics.emits.front().time_ms;
@@ -1149,6 +1161,17 @@ std::vector<MicroResult> run_micro_benchmarks(const size_t runs, const NationInf
     return count;
   });
 
+  // M2b: the phase 1 scan of the nation in the middle of the nation codes. Its cost must be the same as for M2.
+  measure("M2b_phase1_scan_middle_nation", [&]() {
+    const auto middle = static_cast<uint8_t>(nations.name_by_code.size() / 2);
+    const auto rows = scan_lineitem(green, suppliers, middle, middle);
+    auto count = size_t{0};
+    for (const auto& chunk_rows : rows[0]) {
+      count += chunk_rows.size();
+    }
+    return count;
+  });
+
   // M3: the phase 1 scan of all nations with the partitioning by nation (plan C).
   measure("M3_scan_all_nations_partitioned", [&]() {
     const auto rows = scan_lineitem(green, suppliers, 0, static_cast<uint8_t>(nations.name_by_code.size() - 1));
@@ -1188,9 +1211,10 @@ std::vector<MicroResult> run_micro_benchmarks(const size_t runs, const NationInf
 
   // M6: the Hyrise hash join of one chunk of orders with lineitem.
   measure("M6_hyrise_sql_join_65k_orders", [&]() {
-    const auto table = run_sql("SELECT l_orderkey, o_orderdate FROM lineitem, orders WHERE l_orderkey = o_orderkey "
-                               "AND o_orderkey <= " +
-                               std::to_string(max_chunk_orderkey) + ";");
+    const auto table = run_sql(
+        "SELECT l_orderkey, o_orderdate FROM lineitem, orders WHERE l_orderkey = o_orderkey "
+        "AND o_orderkey <= " +
+        std::to_string(max_chunk_orderkey) + ";");
     return static_cast<size_t>(table->row_count());
   });
 
@@ -1204,7 +1228,7 @@ std::vector<MicroResult> run_micro_benchmarks(const size_t runs, const NationInf
   measure("M8_orders_radix_hash_table", [&]() {
     const auto map = prepare_orders();
     return map.find(static_cast<uint64_t>(chunk_orderkeys.front())) ? static_cast<size_t>(orders->row_count())
-                                                                     : size_t{0};
+                                                                    : size_t{0};
   });
 
   // M9: the small preparation of plan B (green parts, supplier lookup array, partsupp hash table).
@@ -1278,7 +1302,8 @@ std::string json_run(const RunMetrics& metrics) {
   stream << "},\"phase1_ms\":" << json_array(metrics.phase1_ms)
          << ",\"phase1_lineitem_ms\":" << json_array(metrics.phase1_lineitem_ms)
          << ",\"phase1_orders_ms\":" << json_array(metrics.phase1_orders_ms)
-         << ",\"phase2_ms\":" << json_array(metrics.phase2_ms) << ",\"emits\":[";
+         << ",\"phase2_ms\":" << json_array(metrics.phase2_ms) << ",\"first_unit_ms\":[" << metrics.first_unit_ms[0]
+         << ',' << metrics.first_unit_ms[1] << ',' << metrics.first_unit_ms[2] << "],\"emits\":[";
   for (auto index = size_t{0}; index < metrics.emits.size(); ++index) {
     stream << (index > 0 ? "," : "") << '[' << metrics.emits[index].time_ms << ',' << metrics.emits[index].rows << ']';
   }
@@ -1314,13 +1339,16 @@ int main(int argc, char* argv[]) {
   Hyrise::get().default_pqp_cache = std::make_shared<SQLPhysicalPlanCache>();
   Hyrise::get().default_lqp_cache = std::make_shared<SQLLogicalPlanCache>();
   std::cout << "Workers: " << Hyrise::get().topology.num_cpus() << ", scale factor: " << scale_factor
-            << ", runs: " << runs << std::endl;
+            << ", runs: " << runs
+            << ", phase 2 priority: " << (phase_two_priority() == SchedulePriority::High ? "high" : "default")
+            << std::endl;
 
   const auto nations = load_nations();
 
   auto json = std::ostringstream{};
   json << std::setprecision(6) << "{\"scale_factor\":" << scale_factor
-       << ",\"workers\":" << Hyrise::get().topology.num_cpus() << ",\"runs\":" << runs;
+       << ",\"workers\":" << Hyrise::get().topology.num_cpus() << ",\"runs\":" << runs
+       << ",\"phase2_priority\":" << (phase_two_priority() == SchedulePriority::High ? "\"high\"" : "\"default\"");
 
   // The blocking plan alone. It also gives the reference result.
   auto reference = std::vector<ResultRow>{};
@@ -1335,8 +1363,7 @@ int main(int argc, char* argv[]) {
       blocking_times.push_back(time);
     }
   }
-  std::cout << "Blocking Q9: median " << median(blocking_times) << " ms, " << reference.size() << " rows"
-            << std::endl;
+  std::cout << "Blocking Q9: median " << median(blocking_times) << " ms, " << reference.size() << " rows" << std::endl;
   json << ",\"result_rows\":" << reference.size() << ",\"blocking_ms\":" << json_array(blocking_times);
 
   if (parts.find("micro") != std::string::npos) {
@@ -1351,14 +1378,14 @@ int main(int argc, char* argv[]) {
   }
 
   const auto plans = std::vector<PlanOptions>{
-      {"A_sql_join", false, false, false, true},     {"C_propagation", false, false, false, false},
-      {"B_scan_1", true, false, false, false},       {"B_scan_dbl", true, false, true, false},
-      {"B2_scan_1", true, true, false, false},       {"B2_scan_dbl", true, true, true, false},
+      {"A_sql_join", false, false, false, true}, {"C_propagation", false, false, false, false},
+      {"B_scan_1", true, false, false, false},   {"B_scan_dbl", true, false, true, false},
+      {"B2_scan_1", true, true, false, false},   {"B2_scan_dbl", true, true, true, false},
   };
 
   const auto run_one = [&](const PlanOptions& options, const std::atomic<bool>* handover) {
-    auto [metrics, emitted] = options.sql_join_driving_relation ? run_plan_a(nations, handover)
-                                                                : run_plan(options, nations, handover);
+    auto [metrics, emitted] =
+        options.sql_join_driving_relation ? run_plan_a(nations, handover) : run_plan(options, nations, handover);
     if (!handover) {
       metrics.check = check_result(emitted, reference);
     } else {
@@ -1383,9 +1410,9 @@ int main(int argc, char* argv[]) {
       for (const auto& options : plans) {
         const auto metrics = run_one(options, nullptr);
         std::cout << "  run " << run << " " << metrics.plan << ": TTFR " << metrics.ttfr_ms << " ms, total "
-                  << metrics.total_ms << " ms, preparation " << metrics.preparation_ms << " ms, units "
-                  << metrics.units << ", equal " << metrics.check.rows_equal << ", ordered "
-                  << metrics.check.prefix_ordered << " " << metrics.check.message << std::endl;
+                  << metrics.total_ms << " ms, preparation " << metrics.preparation_ms << " ms, units " << metrics.units
+                  << ", equal " << metrics.check.rows_equal << ", ordered " << metrics.check.prefix_ordered << " "
+                  << metrics.check.message << std::endl;
         json << (first_entry ? "" : ",") << json_run(metrics);
         first_entry = false;
       }
