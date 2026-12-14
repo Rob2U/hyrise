@@ -136,3 +136,13 @@ target_link_libraries(
     hyrise
     hyriseBenchmarkLib
 )
+
+# Evaluation of the input modes of ordered partition execution (scan mode) with TPC-H Q9
+add_executable(hyriseScanModeEvaluation scan_mode_evaluation.cpp)
+
+target_link_libraries(
+    hyriseScanModeEvaluation
+
+    hyrise
+    hyriseBenchmarkLib
+)
