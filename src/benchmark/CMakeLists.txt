@@ -146,3 +146,28 @@ target_link_libraries(
     hyrise
     hyriseBenchmarkLib
 )
+
+# Benchmark of ordered partition execution (OPE) with the SmartRabbit versions of TPC-H. One program for each query in
+# ope/qNN.cpp, with a shared framework. The query programs do not fail on warnings, so that a plan in progress can be
+# built.
+add_library(hyriseOpeFramework STATIC ope/ope_framework.cpp)
+target_link_libraries(
+    hyriseOpeFramework
+
+    hyrise
+    hyriseBenchmarkLib
+)
+
+file(GLOB OPE_QUERY_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ope/q*.cpp)
+foreach(OPE_QUERY_SOURCE ${OPE_QUERY_SOURCES})
+    get_filename_component(OPE_QUERY ${OPE_QUERY_SOURCE} NAME_WE)
+    add_executable(hyriseOpe_${OPE_QUERY} ${OPE_QUERY_SOURCE})
+    target_compile_options(hyriseOpe_${OPE_QUERY} PRIVATE -Wno-error)
+    target_link_libraries(
+        hyriseOpe_${OPE_QUERY}
+
+        hyriseOpeFramework
+        hyrise
+        hyriseBenchmarkLib
+    )
+endforeach()
